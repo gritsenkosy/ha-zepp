@@ -735,20 +735,22 @@ class ZeppHistorySyncSensor(CoordinatorEntity[ZeppCoordinator], SensorEntity):
 
     @property
     def native_value(self) -> str:
-        status_info = self._hass.data.get(DOMAIN, {}).get("history_sync_status", {})
+        status_info = self._hass.data.get(DOMAIN, {}).get(self.coordinator.entry.entry_id, {}).get("history_sync_status", {})
         status = status_info.get("status", "idle")
         progress = status_info.get("progress", 100 if status == "completed" else 0)
         if status == "syncing":
             synced = status_info.get("synced_days", 0)
             total = status_info.get("total_days", 365)
             return f"Syncing ({synced}/{total} days)"
+        elif status in ("partial", "failed"):
+            return status.capitalize()
         elif status == "completed":
             return "Completed"
         return "Idle"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        status_info = self._hass.data.get(DOMAIN, {}).get("history_sync_status", {})
+        status_info = self._hass.data.get(DOMAIN, {}).get(self.coordinator.entry.entry_id, {}).get("history_sync_status", {})
         return {
             "status": status_info.get("status", "idle"),
             "progress_percent": status_info.get("progress", 100 if status_info.get("status") == "completed" else 0),
