@@ -29,6 +29,7 @@ async def async_sync_historical_data(
     hass: HomeAssistant,
     entry_data: dict[str, Any],
     days: int = 365,
+    entry_id: str | None = None,
 ) -> int:
     """Fetch historical band data from Zepp and import into Home Assistant Long-Term Statistics."""
     session = async_get_clientsession(hass)
@@ -43,7 +44,11 @@ async def async_sync_historical_data(
     now = dt_util.now()
     start_date = now - datetime.timedelta(days=days)
 
-    current_status = hass.data.get(DOMAIN, {}).get("history_sync_status", {}).get("status")
+    runtime = hass.data.setdefault(DOMAIN, {})
+    if entry_id is not None:
+        runtime = runtime[entry_id]
+    failures = 0
+    current_status = runtime.get("history_sync_status", {}).get("status")
     if current_status == "syncing":
         _LOGGER.info("History sync is already in progress, skipping redundant trigger")
         return 0
@@ -51,11 +56,11 @@ async def async_sync_historical_data(
     _LOGGER.info("Starting Zepp history sync for %s days (%s to %s)", days, start_date.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d"))
 
     # Global/runtime sync progress tracker initialized immediately
-    hass.data.setdefault(DOMAIN, {})["history_sync_status"] = {
+    runtime["history_sync_status"] = {
         "status": "syncing",
         "progress": 5,
         "synced_days": 0,
-        "total_days": days,
+        "total_days": days + 1,
         "heart_rate_points": 0,
         "last_synced_date": None,
     }
@@ -102,13 +107,14 @@ async def async_sync_historical_data(
                         pass
         except ZeppAuthError:
             _LOGGER.warning("Zepp authentication expired during history sync. Aborting historical backfill.")
-            break
+            raise
         except Exception as err:
+            failures += 1
             _LOGGER.warning("Error fetching Zepp history chunk %s..%s: %s", from_str, to_str, err)
 
         cursor = chunk_end + datetime.timedelta(days=1)
         progress_val = min(75, int(5 + (len(raw_days) / max(1, days)) * 70))
-        hass.data[DOMAIN]["history_sync_status"].update({
+        runtime["history_sync_status"].update({
             "progress": progress_val,
             "synced_days": len(raw_days),
             "heart_rate_points": sum(len(raw_hr_by_day.get(d, [])) for d in raw_hr_by_day),
@@ -141,6 +147,7 @@ async def async_sync_historical_data(
                 except (ValueError, TypeError):
                     pass
     except Exception as err:
+        failures += 1
         _LOGGER.warning("Error fetching Zepp stress history: %s", err)
 
     # 3. Fetch PAI Events
@@ -163,15 +170,16 @@ async def async_sync_historical_data(
                 except (ValueError, TypeError):
                     pass
     except Exception as err:
+        failures += 1
         _LOGGER.warning("Error fetching Zepp PAI history: %s", err)
 
     if not raw_days:
         _LOGGER.info("No historical Zepp band data retrieved")
-        hass.data[DOMAIN]["history_sync_status"] = {
-            "status": "completed",
+        runtime["history_sync_status"] = {
+            "status": "partial" if failures else "completed",
             "progress": 100,
             "synced_days": 0,
-            "total_days": days,
+            "total_days": days + 1,
             "heart_rate_points": 0,
             "last_synced_date": None,
         }
@@ -363,11 +371,11 @@ async def async_sync_historical_data(
                 )
             )
 
-    hass.data[DOMAIN]["history_sync_status"] = {
+    runtime["history_sync_status"] = {
         "status": "syncing",
         "progress": 85,
         "synced_days": len(raw_days),
-        "total_days": days,
+        "total_days": days + 1,
         "heart_rate_points": len(heart_rate_stats),
         "last_synced_date": sorted_dates[-1] if sorted_dates else None,
     }
@@ -425,6 +433,7 @@ async def async_sync_historical_data(
         try:
             async_import_statistics(hass, meta, stats_list)
         except Exception as err:
+            failures += 1
             _LOGGER.warning("Failed importing statistics for %s: %s", stat_id, err)
 
     _LOGGER.info(
@@ -435,11 +444,11 @@ async def async_sync_historical_data(
         len(pai_stats),
     )
 
-    hass.data[DOMAIN]["history_sync_status"] = {
-        "status": "completed",
+    runtime["history_sync_status"] = {
+        "status": "partial" if failures else "completed",
         "progress": 100,
         "synced_days": len(raw_days),
-        "total_days": days,
+        "total_days": days + 1,
         "heart_rate_points": len(heart_rate_stats),
         "last_synced_date": sorted_dates[-1] if sorted_dates else None,
     }
