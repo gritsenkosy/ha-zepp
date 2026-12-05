@@ -11,7 +11,7 @@ import homeassistant.helpers.config_validation as cv
 from .const import DOMAIN
 from .coordinator import ZeppCoordinator
 from .device_catalog import async_init_device_catalog
-from .history_sync import async_sync_historical_data
+from .history_manager import HistoryManager
 from .services import async_register_services
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,20 +36,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = ZeppCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()
 
-    # Launch background historical backfill (initial 365 days / 1 year)
-    sync_task = hass.async_create_task(
-        async_sync_historical_data(hass, entry.data, days=365)
-    )
-
+    manager = HistoryManager(hass, entry)
     hass.data[DOMAIN][entry.entry_id] = {
         "data": entry.data,
         "coordinator": coordinator,
-        "history_sync_task": sync_task,
+        "history_manager": manager,
     }
 
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await manager.async_startup()
 
     return True
 
@@ -63,10 +60,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     entry_info = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if entry_info:
-        sync_task = entry_info.get("history_sync_task")
-        if sync_task and not sync_task.done():
-            _LOGGER.debug("Cancelling active historical sync task during unload")
-            sync_task.cancel()
+        await entry_info["history_manager"].async_stop()
 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
