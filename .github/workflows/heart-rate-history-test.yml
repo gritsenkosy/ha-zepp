@@ -1,0 +1,18 @@
+name: Heart rate history regression
+on:
+  push:
+    branches: [fix/hourly-heart-rate-history]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  heart-rate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: pip install 'homeassistant==2026.12.0' pytest pytest-asyncio
+      - run: python -m compileall -q custom_components/zepp
+      - run: python -m pytest -v tests/test_heart_rate_history.py
