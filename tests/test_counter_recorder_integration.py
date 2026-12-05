@@ -23,7 +23,8 @@ sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 
 
-def test_transition_and_repeat(tmp_path):
+@pytest.mark.parametrize('fail_import', [False, True])
+def test_transition_and_repeat(tmp_path, monkeypatch, fail_import):
     engine = create_engine(f"sqlite:///{tmp_path / 'recorder.db'}")
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine)
@@ -49,6 +50,17 @@ def test_transition_and_repeat(tmp_path):
         dict(start=boundary-timedelta(hours=1), state=100, sum=1100),
     ]
     task = module._CounterBackfillTask("sensor.test_steps", "steps", rows, timezone.utc, Mock())
+    if fail_import:
+        def fail(*args):
+            raise RuntimeError("forced import failure")
+        monkeypatch.setattr(module, "_import_statistics_with_session", fail)
+        with pytest.raises(RuntimeError, match="forced import failure"):
+            task._backfill(instance)
+        with sessions() as session:
+            assert session.scalar(select(StatisticsShortTerm.sum)) == 0
+            assert list(session.scalars(select(Statistics.sum))) == []
+        engine.dispose()
+        return
     assert task._backfill(instance) == 2
     with sessions() as session:
         assert session.scalar(select(StatisticsShortTerm.sum)) == 1135
@@ -57,3 +69,24 @@ def test_transition_and_repeat(tmp_path):
     with sessions() as session:
         assert session.scalar(select(StatisticsShortTerm.sum)) == 1135
     engine.dispose()
+
+
+def test_prefix_excludes_overlapping_hour():
+    boundary = datetime(2026, 12, 5, 11, 35, tzinfo=timezone.utc)
+    rows = [
+        dict(start=boundary.replace(hour=hour, minute=0), state=hour, sum=hour)
+        for hour in (9, 10, 11, 12)
+    ]
+    assert [row["start"].hour for row in module.historical_prefix(
+        rows, boundary, timezone.utc
+    )] == [9, 10]
+
+
+def test_prefix_rejects_decreasing_sum():
+    boundary = datetime(2026, 12, 5, 11, tzinfo=timezone.utc)
+    rows = [
+        dict(start=boundary-timedelta(hours=2), state=100, sum=100),
+        dict(start=boundary-timedelta(hours=1), state=20, sum=20),
+    ]
+    with pytest.raises(ValueError):
+        module.historical_prefix(rows, boundary, timezone.utc)
