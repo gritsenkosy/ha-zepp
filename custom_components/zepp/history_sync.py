@@ -5,6 +5,8 @@ import asyncio
 import base64
 import datetime
 import logging
+import math
+from collections import defaultdict
 from typing import Any
 
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
@@ -18,6 +20,8 @@ from .api import (
     ZeppAuthError,
     async_fetch_band_data,
     async_fetch_user_events,
+    async_fetch_v2_events,
+    async_fetch_sport_load,
     decode_band_summary,
 )
 from .const import CONF_APPTOKEN, CONF_REGION_HOST, CONF_USERID, DOMAIN
@@ -207,6 +211,7 @@ async def async_sync_historical_data(
         user_tz = datetime.timezone.utc
 
     now_user = datetime.datetime.now(user_tz)
+    extra_stats = await _fetch_recovery_statistics(session, host, apptoken, userid, start_date.date(), now_user.date(), user_tz)
     running_steps = 0.0
     running_distance = 0.0
     running_calories = 0.0
@@ -407,6 +412,8 @@ async def async_sync_historical_data(
         (heart_rate_eid, "bpm", True, False, heart_rate_stats),
         (stress_eid, "score", True, False, stress_stats),
         (pai_eid, "PAI", True, False, pai_stats),
+        *((get_entity_id(suffix), unit, True, False, rows)
+          for suffix, (unit, rows) in extra_stats.items()),
     ]
 
     for stat_id, unit, has_mean, has_sum, stats_list in stat_definitions:
@@ -420,7 +427,7 @@ async def async_sync_historical_data(
             source=RECORDER_DOMAIN,
             statistic_id=stat_id,
             unit_of_measurement=unit,
-            unit_class=None,
+            unit_class="duration" if unit in ("min", "ms") else None,
         )
         try:
             async_import_statistics(hass, meta, stats_list)
@@ -445,3 +452,100 @@ async def async_sync_historical_data(
     }
     async_dispatcher_send(hass, f"{DOMAIN}_history_sync_update")
     return len(raw_days)
+
+
+async def _fetch_recovery_statistics(session, host, token, userid, first_day, today, tz):
+    """Fetch completed local days; HRV offsets are milliseconds from startTime."""
+    units = {"resting_hr": "bpm", "readiness_score": "score",
+             "breathing_score": "score", "hrv": "ms",
+             "training_load_today": "score", "training_load": "score"}
+    daily = {key: {} for key in units if key != "hrv"}
+    samples = {}
+
+    def number(value, lower=0, upper=math.inf):
+        if isinstance(value, (int, float)) and math.isfinite(value) and lower <= value <= upper:
+            return float(value)
+        return None
+
+    def local_day(timestamp):
+        try:
+            return datetime.datetime.fromtimestamp(timestamp / 1000, tz).date()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+
+    def put(key, day, value, updated, lower=0, upper=math.inf):
+        value = number(value, lower, upper)
+        if value is None or day is None or not first_day <= day < today:
+            return
+        previous = daily[key].get(day)
+        if previous is None or updated >= previous[0]:
+            daily[key][day] = (updated, value)
+
+    cursor = first_day
+    while cursor < today:
+        end = min(cursor + datetime.timedelta(days=30), today)
+        start_ms = int(datetime.datetime.combine(cursor, datetime.time.min, tz).timestamp() * 1000)
+        end_ms = int(datetime.datetime.combine(end, datetime.time.min, tz).timestamp() * 1000) - 1
+        for event_type in ("PaiHealthInfo", "readiness"):
+            events = await async_fetch_user_events(
+                session, host, token, userid, event_type,
+                from_ts=start_ms, to_ts=end_ms, limit=500
+            )
+            for event in events:
+                ts = event.get("timestamp")
+                day = local_day(ts)
+                updated = event.get("timestampUpdate") or event.get("uploadTimestamp") or ts or 0
+                if event_type == "PaiHealthInfo":
+                    put("resting_hr", day, event.get("restHr"), updated, 20, 240)
+                elif event.get("subType") == "watch_score":
+                    put("readiness_score", day, event.get("rdnsScore"), updated, 0, 100)
+                    put("breathing_score", day, event.get("ahiScore"), updated, 0, 100)
+        events = await async_fetch_v2_events(
+            session, host, token, "HRVRMSSD", sub_type="real_data",
+            from_ts=start_ms, to_ts=end_ms, limit=500
+        )
+        for event in events:
+            value = event.get("value") or {}
+            start = number(value.get("startTime"), 1)
+            if start is None:
+                continue
+            for sample in value.get("samples") or []:
+                offset = number(sample.get("s"), 0, 86400000)
+                hrv = number(sample.get("hrv"), 1)
+                if offset is None or hrv is None:
+                    continue
+                stamp = start + offset
+                day = local_day(stamp)
+                if day is not None and first_day <= day < today:
+                    samples[stamp] = hrv
+        load = await async_fetch_sport_load(
+            session, host, token, userid, cursor.isoformat(),
+            (end - datetime.timedelta(days=1)).isoformat(), limit=100
+        )
+        for item in load:
+            try:
+                day = datetime.date.fromisoformat(item["dayId"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            updated = item.get("updateTime") or 0
+            put("training_load_today", day, item.get("currnetDayTrainLoad"), updated)
+            put("training_load", day, item.get("wtlSum"), updated)
+        cursor = end
+        await asyncio.sleep(0.2)
+
+    result = {}
+    for key, days in daily.items():
+        rows = []
+        for day, (_, value) in sorted(days.items()):
+            start = datetime.datetime.combine(day, datetime.time.min, tz)
+            rows.append(StatisticData(start=start, mean=value, min=value, max=value, state=value))
+        result[key] = (units[key], rows)
+    hourly = defaultdict(list)
+    for stamp, value in samples.items():
+        hour = datetime.datetime.fromtimestamp(stamp / 1000, datetime.timezone.utc).replace(minute=0, second=0, microsecond=0)
+        hourly[hour].append(value)
+    result["hrv"] = ("ms", [
+        StatisticData(start=hour, mean=sum(values) / len(values), min=min(values), max=max(values), state=sum(values) / len(values))
+        for hour, values in sorted(hourly.items())
+    ])
+    return result
