@@ -24,8 +24,8 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def historical_prefix(rows, boundary, tz):
-    """Use only completed local days strictly before the first Recorder day."""
-    cutoff = datetime.combine(boundary.astimezone(tz).date(), time.min, tzinfo=tz)
+    """Use only complete hours before the first hour covered by Recorder."""
+    cutoff = boundary.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
     result = []
     previous = 0.0
     seen = set()
