@@ -427,7 +427,7 @@ async def async_sync_historical_data(
             source=RECORDER_DOMAIN,
             statistic_id=stat_id,
             unit_of_measurement=unit,
-            unit_class="duration" if unit in ("min", "ms") else None,
+            unit_class={"min": "duration", "ms": "duration", "m": "distance", "kcal": "energy", None: "unitless"}.get(unit),
         )
         try:
             async_import_statistics(hass, meta, stats_list)
@@ -458,7 +458,7 @@ async def _fetch_recovery_statistics(session, host, token, userid, first_day, to
     """Fetch completed local days; HRV offsets are milliseconds from startTime."""
     units = {"resting_hr": "bpm", "readiness_score": "score",
              "breathing_score": "score", "hrv": "ms",
-             "training_load_today": "score", "training_load": "score"}
+             "training_load_today": None, "training_load": None}
     daily = {key: {} for key in units if key != "hrv"}
     samples = {}
 
