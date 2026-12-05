@@ -11,6 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_USERID, DOMAIN
 from .coordinator import ZeppCoordinator
+from .history_manager import start_history_sync
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,7 +59,7 @@ async def async_setup_entry(
         )
 
         buttons.append(ZeppSyncButton(coordinator, device_id, device_name, device_info))
-        buttons.append(ZeppHistoricalSyncButton(coordinator, device_id, device_name, device_info, hass, entry_data))
+        buttons.append(ZeppHistoricalSyncButton(coordinator, device_id, device_name, device_info, hass, entry.entry_id))
 
     async_add_entities(buttons)
 
@@ -103,18 +104,14 @@ class ZeppHistoricalSyncButton(ButtonEntity):
         device_name: str,
         device_info: DeviceInfo,
         hass: HomeAssistant,
-        entry_data: dict[str, Any],
+        entry_id: str,
     ) -> None:
         self._coordinator = coordinator
         self._hass = hass
-        self._entry_data = entry_data
+        self._entry_id = entry_id
         self._attr_unique_id = f"{device_id}_sync_history_365"
         self._attr_device_info = device_info
 
     async def async_press(self) -> None:
         """Handle the button press: start background 365-day historical backfill."""
-        from .history_sync import async_sync_historical_data
-        _LOGGER.info("Starting manual 365-day historical backfill from button")
-        self._hass.async_create_task(
-            async_sync_historical_data(self._hass, self._entry_data, days=365)
-        )
+        start_history_sync(self._hass, self._entry_id, days=365)

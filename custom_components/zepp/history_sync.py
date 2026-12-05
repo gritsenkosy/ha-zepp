@@ -5,6 +5,7 @@ import asyncio
 import base64
 import datetime
 import logging
+import math
 from typing import Any
 
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
@@ -18,6 +19,8 @@ from .api import (
     ZeppAuthError,
     async_fetch_band_data,
     async_fetch_user_events,
+    async_fetch_v2_events,
+    async_fetch_sport_load,
     decode_band_summary,
 )
 from .const import CONF_APPTOKEN, CONF_REGION_HOST, CONF_USERID, DOMAIN
@@ -25,7 +28,122 @@ from .const import CONF_APPTOKEN, CONF_REGION_HOST, CONF_USERID, DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 
-async def async_sync_historical_data(
+async def _fetch_extra_history(session, host, token, userid, start, end, tz):
+    """Fetch additional measurements without altering activity counters."""
+    daily = {k: {} for k in ("resting_hr", "readiness_score", "breathing_score",
+                            "training_load_today", "training_load")}
+    hr_samples = {}
+    failures = 0
+
+    def number(value, lower=0, upper=None):
+        if isinstance(value, bool):
+            return None
+        try:
+            value = float(value)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return value if math.isfinite(value) and value >= lower and (upper is None or value <= upper) else None
+
+    def timestamp(value):
+        n = number(value)
+        if n is None:
+            return None
+        try:
+            return datetime.datetime.fromtimestamp(n / 1000, tz=datetime.timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    def put(key, day, value, rank):
+        if value is None or not start.date() <= day <= end.date():
+            return
+        previous = daily[key].get(day)
+        if previous is None or rank > previous[0]:
+            daily[key][day] = (rank, value)
+
+    cursor = start
+    while cursor < end:
+        stop = min(cursor + datetime.timedelta(days=30), end)
+        lo, hi = int(cursor.timestamp()*1000), int(stop.timestamp()*1000)-1
+        for kind in ("pai", "readiness", "hrv", "sport"):
+            try:
+                if kind == "sport":
+                    items = await async_fetch_sport_load(session, host, token, userid,
+                        cursor.date().isoformat(), stop.date().isoformat(), limit=500)
+                elif kind == "hrv":
+                    items = await async_fetch_v2_events(session, host, token, "HRVRMSSD",
+                        sub_type="real_data", from_ts=lo, to_ts=hi, limit=500)
+                else:
+                    items = await async_fetch_user_events(session, host, token, userid,
+                        "PaiHealthInfo" if kind == "pai" else "readiness",
+                        sub_type="watch_score" if kind == "readiness" else None,
+                        from_ts=lo, to_ts=hi, limit=500)
+                if not items or len(items) >= 500:
+                    failures += 1
+                    _LOGGER.warning("Zepp extra history: %s window empty or possibly truncated (%d rows)", kind, len(items))
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if kind == "sport":
+                        try:
+                            day = datetime.date.fromisoformat(item.get("dayId", ""))
+                        except (TypeError, ValueError):
+                            continue
+                        rank = number(item.get("updateTime")) or 0
+                        put("training_load_today", day, number(item.get("currnetDayTrainLoad")), rank)
+                        put("training_load", day, number(item.get("wtlSum")), rank)
+                        continue
+                    ts = timestamp(item.get("timestamp"))
+                    if ts is None:
+                        continue
+                    day = ts.astimezone(tz).date()
+                    if kind == "pai":
+                        put("resting_hr", day, number(item.get("restHr"), 20, 240), ts.timestamp())
+                    elif kind == "readiness" and item.get("subType") == "watch_score":
+                        rank = number(item.get("timestampUpdate")) or ts.timestamp()*1000
+                        put("readiness_score", day, number(item.get("rdnsScore"), 0, 100), rank)
+                        put("breathing_score", day, number(item.get("ahiScore"), 0, 100), rank)
+                    elif kind == "hrv":
+                        val = item.get("value")
+                        if not isinstance(val, dict):
+                            continue
+                        base = timestamp(val.get("startTime"))
+                        if base is None or not isinstance(val.get("samples"), list):
+                            continue
+                        for sample in val["samples"]:
+                            if not isinstance(sample, dict):
+                                continue
+                            offset = number(sample.get("s"), 0, 86399999)
+                            hrv = number(sample.get("hrv"), 0)
+                            if offset is None or hrv is None or hrv == 0:
+                                continue
+                            t = base + datetime.timedelta(milliseconds=offset)
+                            if start <= t < end:
+                                rank = number(sample.get("u")) or 0
+                                old = hr_samples.get(t)
+                                if old is None or rank > old[0]:
+                                    hr_samples[t] = (rank, hrv)
+            except ZeppAuthError:
+                raise
+            except Exception as err:
+                failures += 1
+                _LOGGER.warning("Zepp extra history %s failed: %s", kind, type(err).__name__)
+            await asyncio.sleep(0.25)
+        cursor = stop
+
+    result = {}
+    for key, values in daily.items():
+        result[key] = [StatisticData(start=datetime.datetime.combine(day, datetime.time(), tzinfo=tz),
+                                     mean=v, min=v, max=v, state=v)
+                       for day, (_, v) in sorted(values.items())]
+    buckets = {}
+    for t, (_, v) in hr_samples.items():
+        buckets.setdefault(t.replace(minute=0, second=0, microsecond=0), []).append(v)
+    result["hrv"] = [StatisticData(start=t, mean=sum(v)/len(v), min=min(v), max=max(v), state=sum(v)/len(v))
+                     for t, v in sorted(buckets.items())]
+    return result, failures
+
+
+async def _sync_historical_data(
     hass: HomeAssistant,
     entry_data: dict[str, Any],
     days: int = 365,
@@ -55,12 +173,13 @@ async def async_sync_historical_data(
         "status": "syncing",
         "progress": 5,
         "synced_days": 0,
-        "total_days": days,
+        "total_days": days + 1,
         "heart_rate_points": 0,
         "last_synced_date": None,
     }
     async_dispatcher_send(hass, f"{DOMAIN}_history_sync_update")
 
+    failures = 0
     # 1. Fetch band_data (Steps, Calories, Distance, Sleep, and data_hr for Heart Rate)
     chunk_size_days = 30
     cursor = start_date
@@ -77,6 +196,8 @@ async def async_sync_historical_data(
             items = await async_fetch_band_data(
                 session, host, apptoken, userid, from_str, to_str, device_type=0, query_type="detail"
             )
+            if not items:
+                failures += 1
             for item in items:
                 d_str = item.get("date_time")
                 if not d_str or d_str in raw_days:
@@ -102,8 +223,9 @@ async def async_sync_historical_data(
                         pass
         except ZeppAuthError:
             _LOGGER.warning("Zepp authentication expired during history sync. Aborting historical backfill.")
-            break
+            raise
         except Exception as err:
+            failures += 1
             _LOGGER.warning("Error fetching Zepp history chunk %s..%s: %s", from_str, to_str, err)
 
         cursor = chunk_end + datetime.timedelta(days=1)
@@ -141,6 +263,7 @@ async def async_sync_historical_data(
                 except (ValueError, TypeError):
                     pass
     except Exception as err:
+        failures += 1
         _LOGGER.warning("Error fetching Zepp stress history: %s", err)
 
     # 3. Fetch PAI Events
@@ -163,15 +286,16 @@ async def async_sync_historical_data(
                 except (ValueError, TypeError):
                     pass
     except Exception as err:
+        failures += 1
         _LOGGER.warning("Error fetching Zepp PAI history: %s", err)
 
     if not raw_days:
         _LOGGER.info("No historical Zepp band data retrieved")
         hass.data[DOMAIN]["history_sync_status"] = {
-            "status": "completed",
+            "status": "failed",
             "progress": 100,
             "synced_days": 0,
-            "total_days": days,
+            "total_days": days + 1,
             "heart_rate_points": 0,
             "last_synced_date": None,
         }
@@ -194,6 +318,9 @@ async def async_sync_historical_data(
     calories_stats: list[StatisticData] = []
     sleep_score_stats: list[StatisticData] = []
     deep_sleep_stats: list[StatisticData] = []
+    extra_sleep_stats: dict[str, list[StatisticData]] = {
+        key: [] for key in ("light_sleep", "rem_sleep", "awake_time", "wake_count", "sleep_duration")
+    }
     sleep_rhr_stats: list[StatisticData] = []
     heart_rate_stats: list[StatisticData] = []
     stress_stats: list[StatisticData] = []
@@ -313,6 +440,27 @@ async def async_sync_historical_data(
                 StatisticData(start=dt, mean=rhr, min=rhr, max=rhr, state=rhr)
             )
 
+        # Additional sleep fields use the same mapping as the live coordinator.
+        # Missing fields are not replaced with zero.
+        phases = [slp.get(key) for key in ("dp", "lt", "dt")]
+        complete = all(isinstance(v, (int, float)) and v >= 0 for v in phases)
+        score = slp.get("ss")
+        valid_sleep = (complete and sum(phases) > 0) or (isinstance(score, (int, float)) and score > 0)
+        if valid_sleep:
+            values = {
+                "light_sleep": slp.get("lt"),
+                "rem_sleep": slp.get("dt"),
+                "awake_time": slp.get("wk"),
+                "wake_count": slp.get("wc"),
+                "sleep_duration": sum(phases) if complete else None,
+            }
+            for key, value in values.items():
+                if isinstance(value, (int, float)) and value >= 0:
+                    extra_sleep_stats[key].append(
+                        StatisticData(start=dt, mean=float(value), min=float(value),
+                                      max=float(value), state=float(value))
+                    )
+
         # 3. Heart Rate: aggregate raw minute samples into hourly min/max/mean buckets (HA recorder requirement)
         if d_str in raw_hr_by_day:
             raw_hr = raw_hr_by_day[d_str]
@@ -367,7 +515,7 @@ async def async_sync_historical_data(
         "status": "syncing",
         "progress": 85,
         "synced_days": len(raw_days),
-        "total_days": days,
+        "total_days": days + 1,
         "heart_rate_points": len(heart_rate_stats),
         "last_synced_date": sorted_dates[-1] if sorted_dates else None,
     }
@@ -381,11 +529,11 @@ async def async_sync_historical_data(
 
     fallback_dev_slug = device_name.lower().replace(" ", "_").replace("-", "_")
 
-    def get_entity_id(unique_suffix: str) -> str:
+    def get_entity_id(unique_suffix: str) -> str | None:
         ent_id = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{device_id}_{unique_suffix}")
         if ent_id:
             return ent_id
-        return f"sensor.{fallback_dev_slug}_{unique_suffix}"
+        return None
 
     steps_eid = get_entity_id("steps")
     distance_eid = get_entity_id("distance")
@@ -409,39 +557,92 @@ async def async_sync_historical_data(
         (pai_eid, "PAI", True, False, pai_stats),
     ]
 
-    for stat_id, unit, has_mean, has_sum, stats_list in stat_definitions:
-        if not stats_list:
-            continue
-        meta = StatisticMetaData(
-            has_mean=has_mean,
-            mean_type=1 if has_mean else 0,
-            has_sum=has_sum,
-            name=None,
-            source=RECORDER_DOMAIN,
-            statistic_id=stat_id,
-            unit_of_measurement=unit,
-            unit_class=None,
-        )
-        try:
-            async_import_statistics(hass, meta, stats_list)
-        except Exception as err:
-            _LOGGER.warning("Failed importing statistics for %s: %s", stat_id, err)
-
-    _LOGGER.info(
-        "Successfully imported %d days of Zepp history (HR: %d pts, Stress: %d pts, PAI: %d pts) into Home Assistant",
-        len(raw_days),
-        len(heart_rate_stats),
-        len(stress_stats),
-        len(pai_stats),
+    stat_definitions.extend(
+        (get_entity_id(key), None if key == "wake_count" else "min", True, False, values)
+        for key, values in extra_sleep_stats.items()
     )
 
+    end = now_user.replace(hour=0, minute=0, second=0, microsecond=0)
+    start = end - datetime.timedelta(days=days)
+    extra, extra_failures = await _fetch_extra_history(session, host, apptoken, userid, start, end, user_tz)
+    failures += extra_failures
+    units = {"resting_hr": "bpm", "readiness_score": "score", "breathing_score": "score",
+             "hrv": "ms", "training_load_today": None, "training_load": None}
+    stat_definitions.extend((get_entity_id(k), units[k], True, False, v) for k, v in extra.items())
+    # Read through Recorder's public service. Fail closed if its response is unexpected.
+    async def read_statistics(ids, since, period="hour"):
+        response = await hass.services.async_call(
+            "recorder", "get_statistics", {"statistic_ids": ids, "start_time": since.isoformat(),
+            "period": period, "types": ["mean", "sum"]}, blocking=True, return_response=True)
+        result = response["statistics"]
+        if not isinstance(result, dict):
+            raise ValueError("Invalid recorder response")
+        return result
+
+    ids = [row[0] for row in stat_definitions if row[0]]
+    existing = await read_statistics(ids, start)
+    activity_ids = [r[0] for r in stat_definitions if r[0] and r[3]]
+    # An existing counter series must not be rebased to zero by a backfill.
+    activity_existing = await read_statistics(activity_ids, datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)) if activity_ids else {}
+    activity_short = await read_statistics(activity_ids, dt_util.now() - datetime.timedelta(days=10), "5minute") if activity_ids else {}
+    expected = {}
+    skipped = []
+    preserved = {}
+    for stat_id, unit, has_mean, has_sum, stats_list in stat_definitions:
+        if not stat_id or not stats_list:
+            failures += 1
+            continue
+        if has_sum and (activity_existing.get(stat_id) or activity_short.get(stat_id)):
+            skipped.append(stat_id)
+            continue
+        old = {datetime.datetime.fromisoformat(r["start"]).timestamp() for r in existing.get(stat_id, [])}
+        rows = [r for r in stats_list if start <= r["start"] < end and r["start"].timestamp() not in old]
+        preserved[stat_id] = sum(start <= row["start"] < end and row["start"].timestamp() in old for row in stats_list)
+        if not rows:
+            continue
+        meta = StatisticMetaData(
+            has_mean=has_mean, mean_type=1 if has_mean else 0, has_sum=has_sum,
+            name=None, source=RECORDER_DOMAIN, statistic_id=stat_id, unit_of_measurement=unit,
+            unit_class={"min": "duration", "ms": "duration", "kcal": "energy", "m": "distance", "%": "unitless", None: "unitless"}.get(unit),
+        )
+        try:
+            async_import_statistics(hass, meta, rows)
+            expected[stat_id] = {r["start"].timestamp() for r in rows}
+        except Exception as err:
+            failures += 1
+            _LOGGER.warning("Failed importing statistics for %s: %s", stat_id, type(err).__name__)
+    # Queueing is not persistence: verify rows via Recorder before claiming success.
+    missing = {}
+    if expected:
+        for attempt in range(10):
+            actual = await read_statistics(list(expected), start)
+            missing = {eid: len(times - {datetime.datetime.fromisoformat(r["start"]).timestamp()
+                        for r in actual.get(eid, []) if r.get("sum") is not None or r.get("mean") is not None})
+                       for eid, times in expected.items()}
+            if not any(missing.values()):
+                break
+            await asyncio.sleep(2)
+    failures += sum(n > 0 for n in missing.values())
+    verified = {eid: len(times) - missing.get(eid, 0) for eid, times in expected.items()}
+    _LOGGER.warning("Zepp history: verified new rows=%s; preserved=%s; counters skipped=%s; missing=%s; issues=%d",
+                    verified, preserved, skipped, missing, failures)
     hass.data[DOMAIN]["history_sync_status"] = {
-        "status": "completed",
-        "progress": 100,
-        "synced_days": len(raw_days),
-        "total_days": days,
-        "heart_rate_points": len(heart_rate_stats),
+        "status": "partial" if failures else "completed", "progress": 100,
+        "synced_days": len(raw_days), "total_days": days + 1, "heart_rate_points": len(heart_rate_stats),
         "last_synced_date": sorted_dates[-1] if sorted_dates else None,
+        "verified_rows": verified, "preserved_rows": preserved, "skipped_counters": skipped, "issues": failures,
     }
     async_dispatcher_send(hass, f"{DOMAIN}_history_sync_update")
     return len(raw_days)
+
+
+async def async_sync_historical_data(hass: HomeAssistant, entry_data: dict[str, Any], days: int = 365) -> int:
+    """Keep the status truthful even when fetching or Recorder verification raises."""
+    try:
+        return await _sync_historical_data(hass, entry_data, days)
+    except Exception as err:
+        _LOGGER.warning("Zepp history synchronization failed: %s", type(err).__name__)
+        status = hass.data.setdefault(DOMAIN, {}).setdefault("history_sync_status", {})
+        status.update(status="failed", progress=100)
+        async_dispatcher_send(hass, f"{DOMAIN}_history_sync_update")
+        return 0

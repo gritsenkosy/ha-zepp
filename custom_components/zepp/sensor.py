@@ -744,6 +744,10 @@ class ZeppHistorySyncSensor(CoordinatorEntity[ZeppCoordinator], SensorEntity):
             return f"Syncing ({synced}/{total} days)"
         elif status == "completed":
             return "Completed"
+        elif status == "partial":
+            return "Partial"
+        elif status == "failed":
+            return "Failed"
         return "Idle"
 
     @property
@@ -756,4 +760,8 @@ class ZeppHistorySyncSensor(CoordinatorEntity[ZeppCoordinator], SensorEntity):
             "total_days": status_info.get("total_days", 365),
             "heart_rate_points": status_info.get("heart_rate_points", 0),
             "last_synced_date": status_info.get("last_synced_date"),
+            "verified_rows": status_info.get("verified_rows", {}),
+            "preserved_rows": status_info.get("preserved_rows", {}),
+            "skipped_counters": status_info.get("skipped_counters", []),
+            "issues": status_info.get("issues", 0),
         }

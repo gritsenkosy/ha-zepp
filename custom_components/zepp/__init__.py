@@ -1,6 +1,7 @@
 """The Zepp (Amazfit) integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -11,7 +12,7 @@ import homeassistant.helpers.config_validation as cv
 from .const import DOMAIN
 from .coordinator import ZeppCoordinator
 from .device_catalog import async_init_device_catalog
-from .history_sync import async_sync_historical_data
+from .history_manager import start_history_sync
 from .services import async_register_services
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,20 +37,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = ZeppCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()
 
-    # Launch background historical backfill (initial 365 days / 1 year)
-    sync_task = hass.async_create_task(
-        async_sync_historical_data(hass, entry.data, days=365)
-    )
-
     hass.data[DOMAIN][entry.entry_id] = {
         "data": entry.data,
         "coordinator": coordinator,
-        "history_sync_task": sync_task,
+        "history_sync_task": None,
     }
 
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    start_history_sync(hass, entry.entry_id)
 
     return True
 
@@ -67,6 +64,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if sync_task and not sync_task.done():
             _LOGGER.debug("Cancelling active historical sync task during unload")
             sync_task.cancel()
+            await asyncio.gather(sync_task, return_exceptions=True)
 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:

@@ -145,6 +145,16 @@ class ZeppCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "last_updated": now.isoformat(),
         }
         result["last_updated"] = now.isoformat()
+        # These fields use first-valid-value selection within a single poll.
+        # Do not let cached values block that selection on later polls.
+        refresh_fields = (
+            "sleep_score", "sleep_duration", "deep_sleep", "light_sleep",
+            "rem_sleep", "awake_time", "wake_count", "sleep_rhr", "resting_hr",
+            "spo2", "breathing_score", "odi", "readiness_score",
+        )
+        previous = {key: result.get(key) for key in refresh_fields}
+        for key in refresh_fields:
+            result[key] = None
 
         # 1. Band data: Steps, Distance, Calories, Sleep, and Heart Rate
         try:
@@ -216,35 +226,34 @@ class ZeppCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         except Exception as hr_err:
                             _LOGGER.debug("Error decoding data_hr: %s", hr_err)
 
-                # Sleep analysis: inspect most recent recorded sleep session (today or yesterday)
-                for item in reversed(band_items):
-                    if result.get("sleep_score") is not None:
-                        break
+                # Select the newest actual sleep record, not a cached value.
+                for item in sorted(band_items, key=lambda x: x.get("date_time") or "", reverse=True):
                     summary_raw = item.get("summary")
-                    if summary_raw:
-                        summary = decode_band_summary(summary_raw)
-                        if summary and "slp" in summary:
-                            slp = summary["slp"]
-                            result["sleep_score"] = slp.get("ss")
-                            dp = slp.get("dp", 0)
-                            lt = slp.get("lt", 0)
-                            dt = slp.get("dt", 0)
-                            result["deep_sleep"] = dp
-                            result["light_sleep"] = lt
-                            result["rem_sleep"] = dt
-                            result["awake_time"] = slp.get("wk")
-                            result["wake_count"] = slp.get("wc")
-                            result["sleep_duration"] = dp + lt + dt
-                            result["sleep_rhr"] = slp.get("rhr")
-                            if result["sleep_rhr"]:
-                                result["resting_hr"] = result["sleep_rhr"]
-
-                if band_items:
-                    try:
-                        from homeassistant.components.recorder import get_instance
-                        await get_instance(self.hass).async_add_executor_job(self._sync_hourly_statistics, band_items)
-                    except Exception as hist_err:
-                        _LOGGER.debug("Failed backfilling hourly statistics: %s", hist_err)
+                    if not summary_raw:
+                        continue
+                    summary = decode_band_summary(summary_raw)
+                    slp = summary.get("slp") if summary else None
+                    if not isinstance(slp, dict):
+                        continue
+                    phases = [slp.get(key) for key in ("dp", "lt", "dt")]
+                    complete = all(isinstance(v, (int, float)) and v >= 0 for v in phases)
+                    score = slp.get("ss")
+                    if not ((complete and sum(phases) > 0) or (isinstance(score, (int, float)) and score > 0)):
+                        continue
+                    result["sleep_score"] = score
+                    result["deep_sleep"], result["light_sleep"], result["rem_sleep"] = phases
+                    result["awake_time"] = slp.get("wk")
+                    result["wake_count"] = slp.get("wc")
+                    result["sleep_duration"] = sum(phases) if complete else None
+                    rhr = slp.get("rhr")
+                    if isinstance(rhr, (int, float)) and rhr > 0:
+                        result["sleep_rhr"] = rhr
+                        result["resting_hr"] = rhr
+                    # Do not mix missing phases of a new sleep record with the old one.
+                    for key in ("sleep_score", "sleep_duration", "deep_sleep", "light_sleep",
+                                "rem_sleep", "awake_time", "wake_count", "sleep_rhr"):
+                        previous[key] = None
+                    break
         except ZeppAuthError:
             raise
         except Exception as err:
@@ -362,7 +371,8 @@ class ZeppCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 result["readiness_score"] = int(rev["rdnsScore"])
                             except (ValueError, TypeError):
                                 pass
-                        break
+                        if result["readiness_score"] is not None and result["breathing_score"] is not None:
+                            break
 
             # Fallback: if ODI was recorded as 0.0 (0 desaturations), breathing quality is optimal (100)
             if result["breathing_score"] is None and result["odi"] == 0.0:
@@ -473,6 +483,9 @@ class ZeppCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as dev_err:
             _LOGGER.debug("Failed refreshing device batteries: %s", dev_err)
 
+        for key in refresh_fields:
+            if result.get(key) is None:
+                result[key] = previous[key]
         return result
 
     async def _async_update_data(self) -> dict[str, Any]:
@@ -490,134 +503,3 @@ class ZeppCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:
             _LOGGER.exception("Error updating Zepp coordinator: %s", err)
             raise UpdateFailed(f"Error communicating with Zepp cloud: {err}") from err
-
-    def _sync_hourly_statistics(self, band_items: list[dict[str, Any]]) -> None:
-        """Backfill hourly statistics into HA recorder for detailed bar charts."""
-        try:
-            from sqlalchemy import text
-            from homeassistant.components.recorder.util import session_scope
-            import base64
-        except ImportError:
-            return
-
-        try:
-            with session_scope(hass=self.hass) as session:
-                res = session.execute(text(
-                    "SELECT id, statistic_id FROM statistics_meta "
-                    "WHERE statistic_id IN ('sensor.amazfit_active_steps', 'sensor.amazfit_active_distance', 'sensor.amazfit_active_calories')"
-                )).fetchall()
-                meta_map = {row[1]: row[0] for row in res}
-                step_meta = meta_map.get("sensor.amazfit_active_steps")
-                dis_meta = meta_map.get("sensor.amazfit_active_distance")
-                cal_meta = meta_map.get("sensor.amazfit_active_calories")
-                if not step_meta:
-                    return
-
-                for item in band_items:
-                    date_str = item.get("date_time")
-                    act_raw = item.get("data")
-                    if not date_str or not act_raw:
-                        continue
-
-                    try:
-                        raw_act = base64.b64decode(act_raw)
-                    except Exception:
-                        continue
-
-                    if len(raw_act) < 3:
-                        continue
-
-                    summary_raw = item.get("summary")
-                    summary = decode_band_summary(summary_raw) if summary_raw else {}
-                    stp = summary.get("stp", {})
-                    total_steps = int(stp.get("ttl", 0))
-                    total_dis = int(stp.get("dis", 0))
-                    total_cal = int(stp.get("cal", 0))
-
-                    dis_ratio = total_dis / total_steps if total_steps > 0 else 0.726
-                    cal_ratio = total_cal / total_steps if total_steps > 0 else 0.029
-
-                    parts = [int(p) for p in date_str.split("-")]
-                    day_start = dt_util.as_local(datetime.datetime(parts[0], parts[1], parts[2], 0, 0, 0))
-                    day_start_ts = day_start.timestamp()
-
-                    base_row = session.execute(text(
-                        "SELECT sum FROM statistics WHERE metadata_id = :mid AND start_ts < :start_ts ORDER BY start_ts DESC LIMIT 1"
-                    ), {"mid": step_meta, "start_ts": day_start_ts}).fetchone()
-                    base_step_sum = float(base_row[0]) if base_row and base_row[0] is not None else 0.0
-
-                    base_dis_row = session.execute(text(
-                        "SELECT sum FROM statistics WHERE metadata_id = :mid AND start_ts < :start_ts ORDER BY start_ts DESC LIMIT 1"
-                    ), {"mid": dis_meta, "start_ts": day_start_ts}).fetchone() if dis_meta else None
-                    base_dis_sum = float(base_dis_row[0]) if base_dis_row and base_dis_row[0] is not None else 0.0
-
-                    base_cal_row = session.execute(text(
-                        "SELECT sum FROM statistics WHERE metadata_id = :mid AND start_ts < :start_ts ORDER BY start_ts DESC LIMIT 1"
-                    ), {"mid": cal_meta, "start_ts": day_start_ts}).fetchone() if cal_meta else None
-                    base_cal_sum = float(base_cal_row[0]) if base_cal_row and base_cal_row[0] is not None else 0.0
-
-                    now_local = dt_util.now()
-                    is_today = (day_start.date() == now_local.date())
-                    max_hour = now_local.hour if is_today else 23
-
-                    cum_steps = 0
-                    for h in range(max_hour + 1):
-                        dt_hour = day_start + datetime.timedelta(hours=h)
-                        hour_ts = dt_hour.timestamp()
-
-                        m_start = h * 60
-                        m_end = (h + 1) * 60
-                        if m_start < len(raw_act) // 3:
-                            h_steps = sum(raw_act[m * 3 + 2] for m in range(m_start, min(m_end, len(raw_act) // 3)))
-                        else:
-                            h_steps = 0
-
-                        cum_steps += h_steps
-                        cum_dis = round(cum_steps * dis_ratio)
-                        cum_cal = round(cum_steps * cal_ratio)
-
-                        step_sum = base_step_sum + cum_steps
-                        dis_sum = base_dis_sum + cum_dis
-                        cal_sum = base_cal_sum + cum_cal
-
-                        existing = session.execute(text(
-                            "SELECT id FROM statistics WHERE metadata_id = :mid AND start_ts = :ts"
-                        ), {"mid": step_meta, "ts": hour_ts}).fetchone()
-                        if existing:
-                            session.execute(text(
-                                "UPDATE statistics SET state = :st, sum = :sm WHERE id = :id"
-                            ), {"st": float(cum_steps), "sm": step_sum, "id": existing[0]})
-                        else:
-                            session.execute(text(
-                                "INSERT INTO statistics (metadata_id, start_ts, state, sum) VALUES (:mid, :ts, :st, :sm)"
-                            ), {"mid": step_meta, "ts": hour_ts, "st": float(cum_steps), "sm": step_sum})
-
-                        if dis_meta:
-                            existing_d = session.execute(text(
-                                "SELECT id FROM statistics WHERE metadata_id = :mid AND start_ts = :ts"
-                            ), {"mid": dis_meta, "ts": hour_ts}).fetchone()
-                            if existing_d:
-                                session.execute(text(
-                                    "UPDATE statistics SET state = :st, sum = :sm WHERE id = :id"
-                                ), {"st": float(cum_dis), "sm": dis_sum, "id": existing_d[0]})
-                            else:
-                                session.execute(text(
-                                    "INSERT INTO statistics (metadata_id, start_ts, state, sum) VALUES (:mid, :ts, :st, :sm)"
-                                ), {"mid": dis_meta, "ts": hour_ts, "st": float(cum_dis), "sm": dis_sum})
-
-                        if cal_meta:
-                            existing_c = session.execute(text(
-                                "SELECT id FROM statistics WHERE metadata_id = :mid AND start_ts = :ts"
-                            ), {"mid": cal_meta, "ts": hour_ts}).fetchone()
-                            if existing_c:
-                                session.execute(text(
-                                    "UPDATE statistics SET state = :st, sum = :sm WHERE id = :id"
-                                ), {"st": float(cum_cal), "sm": cal_sum, "id": existing_c[0]})
-                            else:
-                                session.execute(text(
-                                    "INSERT INTO statistics (metadata_id, start_ts, state, sum) VALUES (:mid, :ts, :st, :sm)"
-                                ), {"mid": cal_meta, "ts": hour_ts, "st": float(cum_cal), "sm": cal_sum})
-
-                session.commit()
-        except Exception as err:
-            _LOGGER.debug("Error updating hourly statistics: %s", err)
