@@ -7,6 +7,8 @@ import datetime
 import logging
 from typing import Any
 
+from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
 from homeassistant.components.recorder.statistics import async_import_statistics
 from homeassistant.core import HomeAssistant
@@ -82,6 +84,8 @@ async def async_sync_historical_data(
             items = await async_fetch_band_data(
                 session, host, apptoken, userid, from_str, to_str, device_type=0, query_type="detail"
             )
+            if not items:
+                failures += 1
             for item in items:
                 d_str = item.get("date_time")
                 if not d_str or d_str in raw_days:
@@ -417,6 +421,7 @@ async def async_sync_historical_data(
         (pai_eid, "PAI", True, False, pai_stats),
     ]
 
+    expected = {}
     for stat_id, unit, has_mean, has_sum, stats_list in stat_definitions:
         if not stats_list:
             continue
@@ -432,12 +437,28 @@ async def async_sync_historical_data(
         )
         try:
             async_import_statistics(hass, meta, stats_list)
+            expected[stat_id] = (has_sum, {row['start'].timestamp() for row in stats_list})
         except Exception as err:
             failures += 1
             _LOGGER.warning("Failed importing statistics for %s: %s", stat_id, err)
 
+    recorder = get_instance(hass)
+    await recorder.async_block_till_done()
+    for stat_id, (has_sum, timestamps) in expected.items():
+        actual = await recorder.async_add_executor_job(
+            statistics_during_period, hass,
+            datetime.datetime.fromtimestamp(min(timestamps), datetime.timezone.utc),
+            datetime.datetime.fromtimestamp(max(timestamps) + 3600, datetime.timezone.utc),
+            {stat_id}, "hour", None, {"sum" if has_sum else "mean"},
+        )
+        field = "sum" if has_sum else "mean"
+        present = {row["start"] for row in actual.get(stat_id, []) if row.get(field) is not None}
+        if not timestamps <= present:
+            failures += 1
+            _LOGGER.warning("Missing imported statistics for %s", stat_id)
+
     _LOGGER.info(
-        "Successfully imported %d days of Zepp history (HR: %d pts, Stress: %d pts, PAI: %d pts) into Home Assistant",
+        "Finished importing %d days of Zepp history (HR: %d pts, Stress: %d pts, PAI: %d pts) into Home Assistant",
         len(raw_days),
         len(heart_rate_stats),
         len(stress_stats),
