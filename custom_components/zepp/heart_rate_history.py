@@ -75,11 +75,22 @@ def changed_rows(rows, existing, latest_compiled):
     return changed
 
 
-async def async_reconcile_heart_rate(hass, device_id, items, now):
+def active_heart_rate_entity_id(registry, entry_id):
+    """Resolve the only enabled pulse sensor belonging to this config entry."""
+    candidates = [
+        entity.entity_id
+        for entity in er.async_entries_for_config_entry(registry, entry_id)
+        if entity.platform == DOMAIN
+        and entity.domain == "sensor"
+        and entity.unique_id.endswith("_heart_rate")
+        and not entity.disabled
+    ]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+async def async_reconcile_heart_rate(hass, entry_id, items, now):
     """Import only changed heart-rate hours, with no writes to counter series."""
-    entity_id = er.async_get(hass).async_get_entity_id(
-        "sensor", DOMAIN, f"{device_id}_heart_rate"
-    )
+    entity_id = active_heart_rate_entity_id(er.async_get(hass), entry_id)
     if not entity_id or not hass.services.has_service("recorder", "get_statistics"):
         return 0
     rows = hourly_heart_rate(items, now, ZoneInfo(hass.config.time_zone))

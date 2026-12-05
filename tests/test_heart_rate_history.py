@@ -62,8 +62,11 @@ async def test_import_only_heart_rate_with_existing_metadata(monkeypatch):
                 "has_sum": False, "mean_type": module.StatisticMeanType.ARITHMETIC,
                 "name": None}
     registry = Mock()
-    registry.async_get_entity_id.return_value = eid
     monkeypatch.setattr(module.er, "async_get", Mock(return_value=registry))
+    monkeypatch.setattr(module.er, "async_entries_for_config_entry", Mock(return_value=[
+        entity(eid, "test_heart_rate"),
+        entity("sensor.other_heart_rate", "other_heart_rate", disabled=True),
+    ]))
     recorder = Mock()
     recorder.async_add_executor_job = AsyncMock(return_value={eid: (1, metadata)})
     monkeypatch.setattr(module, "get_instance", Mock(return_value=recorder))
@@ -89,3 +92,28 @@ def test_dst_transition_day_is_skipped():
     tz = ZoneInfo("Europe/Amsterdam")
     assert module.hourly_heart_rate([band("2026-10-25", {60: 75})],
         datetime(2026, 10, 26, 12, tzinfo=tz), tz) == []
+
+
+def entity(eid, unique_id, disabled=False, platform="zepp", domain="sensor"):
+    return SimpleNamespace(entity_id=eid, unique_id=unique_id,
+        disabled=disabled, platform=platform, domain=domain)
+
+
+@pytest.mark.parametrize("entries,expected", [
+    ([entity("sensor.bip", "BIP_heart_rate"),
+      entity("sensor.old", "OLD_heart_rate", disabled=True)], "sensor.bip"),
+    ([entity("sensor.bip", "BIP_heart_rate"),
+      entity("sensor.old", "OLD_heart_rate")], None),
+    ([entity("sensor.old", "OLD_heart_rate", disabled=True)], None),
+    ([], None),
+    ([entity("sensor.bip", "BIP_heart_rate"),
+      entity("sensor.resting", "BIP_resting_hr"),
+      entity("sensor.sleep", "BIP_sleep_rhr"),
+      entity("sensor.foreign", "other_heart_rate", platform="other")], "sensor.bip"),
+])
+def test_select_only_enabled_pulse_sensor(monkeypatch, entries, expected):
+    registry = Mock()
+    lookup = Mock(return_value=entries)
+    monkeypatch.setattr(module.er, "async_entries_for_config_entry", lookup)
+    assert module.active_heart_rate_entity_id(registry, "entry-123") == expected
+    lookup.assert_called_once_with(registry, "entry-123")

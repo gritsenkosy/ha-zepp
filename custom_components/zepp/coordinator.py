@@ -227,12 +227,13 @@ class ZeppCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         except Exception as hr_err:
                             _LOGGER.debug("Error decoding data_hr: %s", hr_err)
 
-                # Band data is account-scoped, so do not attribute it to
-                # multiple devices. Never create a guessed statistics ID.
-                if len(self.devices) <= 1:
+                # Band data is account-scoped. Reconcile only if this
+                # config entry has exactly one enabled heart-rate sensor.
+                if self.entry is not None:
                     try:
-                        device_id = str(self.devices[0].get("device_id", self.userid)) if self.devices else self.userid
-                        await async_reconcile_heart_rate(self.hass, device_id, band_items, now)
+                        await async_reconcile_heart_rate(
+                            self.hass, self.entry.entry_id, band_items, now
+                        )
                     except Exception:
                         _LOGGER.exception("Failed reconciling recent heart-rate history")
 
