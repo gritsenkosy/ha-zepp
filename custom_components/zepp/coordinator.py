@@ -23,6 +23,7 @@ from .api import (
     async_login_web,
     decode_band_summary,
 )
+from .heart_rate_history import async_reconcile_heart_rate
 from .const import (
     CONF_APPTOKEN,
     CONF_CNAME,
@@ -225,6 +226,15 @@ class ZeppCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 break
                         except Exception as hr_err:
                             _LOGGER.debug("Error decoding data_hr: %s", hr_err)
+
+                # Band data is account-scoped, so do not attribute it to
+                # multiple devices. Never create a guessed statistics ID.
+                if len(self.devices) <= 1:
+                    try:
+                        device_id = str(self.devices[0].get("device_id", self.userid)) if self.devices else self.userid
+                        await async_reconcile_heart_rate(self.hass, device_id, band_items, now)
+                    except Exception:
+                        _LOGGER.exception("Failed reconciling recent heart-rate history")
 
                 # Select the newest actual sleep record, not a cached value.
                 for item in sorted(band_items, key=lambda x: x.get("date_time") or "", reverse=True):
