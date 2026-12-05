@@ -211,7 +211,16 @@ async def async_sync_historical_data(
         user_tz = datetime.timezone.utc
 
     now_user = datetime.datetime.now(user_tz)
-    extra_stats = await _fetch_recovery_statistics(session, host, apptoken, userid, start_date.date(), now_user.date(), user_tz)
+    try:
+        extra_stats = await _fetch_recovery_statistics(
+            session, host, apptoken, userid,
+            start_date.astimezone(user_tz).date(), now_user.date(), user_tz,
+        )
+    except ZeppAuthError:
+        raise
+    except Exception:
+        _LOGGER.exception("Failed fetching additional recovery history")
+        extra_stats = {}
     running_steps = 0.0
     running_distance = 0.0
     running_calories = 0.0
@@ -416,6 +425,7 @@ async def async_sync_historical_data(
           for suffix, (unit, rows) in extra_stats.items()),
     ]
 
+    extra_ids = {get_entity_id(suffix) for suffix in extra_stats}
     for stat_id, unit, has_mean, has_sum, stats_list in stat_definitions:
         if not stats_list:
             continue
@@ -427,7 +437,8 @@ async def async_sync_historical_data(
             source=RECORDER_DOMAIN,
             statistic_id=stat_id,
             unit_of_measurement=unit,
-            unit_class={"min": "duration", "ms": "duration", "m": "distance", "kcal": "energy", None: "unitless"}.get(unit),
+            unit_class=({"ms": "duration", None: "unitless"}.get(unit)
+                        if stat_id in extra_ids else None),
         )
         try:
             async_import_statistics(hass, meta, stats_list)
@@ -463,7 +474,7 @@ async def _fetch_recovery_statistics(session, host, token, userid, first_day, to
     samples = {}
 
     def number(value, lower=0, upper=math.inf):
-        if isinstance(value, (int, float)) and math.isfinite(value) and lower <= value <= upper:
+        if type(value) in (int, float) and math.isfinite(value) and lower <= value <= upper:
             return float(value)
         return None
 
