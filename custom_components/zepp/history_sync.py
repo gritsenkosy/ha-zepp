@@ -9,7 +9,8 @@ from typing import Any
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
-from homeassistant.components.recorder.statistics import async_import_statistics, statistics_during_period
+from homeassistant.components.recorder.statistics import async_import_statistics
+from .counter_history import async_backfill_counter
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -415,22 +416,17 @@ async def async_sync_historical_data(
         if not stats_list:
             continue
         if has_sum:
-            # Never overwrite an existing Recorder cumulative series with a zero-based backfill.
-            # This also protects data outside the requested import window.
             try:
-                existing = await get_instance(hass).async_add_executor_job(
-                    statistics_during_period, hass,
-                    datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc),
-                    None, {stat_id}, "hour", None, {"sum"},
+                imported = await async_backfill_counter(
+                    hass, stat_id, unit, stats_list, user_tz
                 )
             except Exception:
-                _LOGGER.exception("Unable to verify existing counter %s; skipping import", stat_id)
+                _LOGGER.exception("Counter backfill failed for %s", stat_id)
                 skipped_counters.append(stat_id)
                 continue
-            if existing.get(stat_id):
-                _LOGGER.info("Preserving existing cumulative statistics for %s", stat_id)
+            if not imported:
                 skipped_counters.append(stat_id)
-                continue
+            continue
         meta = StatisticMetaData(
             has_mean=has_mean,
             mean_type=1 if has_mean else 0,
