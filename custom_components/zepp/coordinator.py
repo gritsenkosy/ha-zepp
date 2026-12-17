@@ -23,6 +23,7 @@ from .api import (
     async_login_web,
     decode_band_summary,
 )
+from .readiness import async_fetch_readiness
 from .const import (
     CONF_APPTOKEN,
     CONF_CNAME,
@@ -342,27 +343,11 @@ class ZeppCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # 3.1 Sleep Breathing Quality & Readiness from Readiness events
         try:
-            readiness_events = await async_fetch_user_events(
-                session, self.host, self.apptoken, self.userid, "readiness", limit=10
+            scores = await async_fetch_readiness(
+                async_fetch_user_events, session, self.host, self.apptoken,
+                self.userid, now,
             )
-            if readiness_events:
-                for rev in readiness_events:
-                    if rev.get("subType") == "watch_score":
-                        # AHI Breathing Score (0-100)
-                        if result["breathing_score"] is None and rev.get("ahiScore") is not None:
-                            try:
-                                ahi = int(rev["ahiScore"])
-                                if ahi >= 0:
-                                    result["breathing_score"] = ahi
-                            except (ValueError, TypeError):
-                                pass
-                        # Readiness Score (0-100)
-                        if result["readiness_score"] is None and rev.get("rdnsScore") is not None:
-                            try:
-                                result["readiness_score"] = int(rev["rdnsScore"])
-                            except (ValueError, TypeError):
-                                pass
-                        break
+            result.update(scores)
 
             # Fallback: if ODI was recorded as 0.0 (0 desaturations), breathing quality is optimal (100)
             if result["breathing_score"] is None and result["odi"] == 0.0:
